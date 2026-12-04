@@ -12,6 +12,22 @@ var ZoteroOpenAlexPrefs = {
 	RATE_LIMIT_URL: 'https://api.openalex.org/rate-limit',
 	PREF_API_KEY: 'extensions.zotero.openalexpdf.apiKey',
 
+	/**
+	 * Attach the handlers. They are not `oncommand` attributes in the markup because
+	 * Zotero 11's platform blocks inline event handlers.
+	 */
+	init() {
+		let on = (id, type, handler) => {
+			let elem = document.getElementById(id);
+			if (elem) {
+				elem.addEventListener(type, handler);
+			}
+		};
+		on('openalex-pdf-apikey-test', 'command', () => this.testKey());
+		on('openalex-pdf-apikey-get', 'command', () => this.openKeyPage());
+		on('openalex-pdf-about-link', 'click', () => this.openLittview());
+	},
+
 	openKeyPage() {
 		Zotero.launchURL(this.KEY_PAGE);
 	},
@@ -64,27 +80,59 @@ var ZoteroOpenAlexPrefs = {
 			return;
 		}
 
-		// Every OpenAlex response carries the balance; the body shape may vary
-		let remaining = xhr.getResponseHeader('X-RateLimit-Remaining');
-		if (remaining === null && xhr.response) {
+		// OpenAlex counts usage in dollars: `rate_limit.daily_remaining_usd` of
+		// `daily_budget_usd` in the body, and the same in every response's headers
+		let limits = {};
+		try {
 			let body = typeof xhr.response === 'string' ? JSON.parse(xhr.response) : xhr.response;
-			remaining = body.remaining
-				|| body.credits_remaining
-				|| (body.rate_limit && body.rate_limit.remaining);
+			limits = (body && body.rate_limit) || {};
 		}
+		catch (e) {
+			Zotero.logError(e);
+		}
+		let remaining = this._dollars(limits.daily_remaining_usd,
+			xhr.getResponseHeader('X-RateLimit-Remaining-USD'));
+		let budget = this._dollars(limits.daily_budget_usd,
+			xhr.getResponseHeader('X-RateLimit-Limit-USD'));
 
-		if (remaining === null || remaining === undefined || remaining === '') {
-			this._setStatus('openalex-pdf-prefs-apikey-valid-nocredits');
+		if (remaining && budget) {
+			this._setStatus('openalex-pdf-prefs-apikey-valid', { remaining, budget });
+		}
+		else if (remaining) {
+			this._setStatus('openalex-pdf-prefs-apikey-valid-remaining', { remaining });
 		}
 		else {
-			this._setStatus('openalex-pdf-prefs-apikey-valid', {
-				remaining: Number(remaining).toLocaleString()
-			});
+			this._setStatus('openalex-pdf-prefs-apikey-valid-nocredits');
 		}
+	},
+
+	/** The first of the values that is an amount, as "$0.98"; null if none is. */
+	_dollars(...values) {
+		for (let value of values) {
+			let amount = value === null || value === undefined || value === '' ? NaN : Number(value);
+			if (Number.isFinite(amount) && amount >= 0) {
+				return '$' + amount.toFixed(2);
+			}
+		}
+		return null;
 	}
 };
 
 // Pane scripts are loaded into a sandbox whose prototype is the preferences window, so
-// a bare `var` here is invisible to the inline oncommand handlers in the XHTML -- those
-// are compiled against the window itself. Publish the object explicitly.
+// a bare `var` here is invisible from the window itself. Publish the object explicitly,
+// which is what lets the pane be driven from Run JavaScript.
 window.ZoteroOpenAlexPrefs = ZoteroOpenAlexPrefs;
+
+// This script runs before the pane's markup is inserted, so there is nothing to attach
+// handlers to yet. Zotero sends the pane's root element a `load` event once it is in
+// place. `load` does not bubble, hence the capturing listener.
+(function () {
+	let onLoad = (event) => {
+		if (!event.target || event.target.id !== 'openalex-pdf-prefpane') {
+			return;
+		}
+		document.removeEventListener('load', onLoad, true);
+		ZoteroOpenAlexPrefs.init();
+	};
+	document.addEventListener('load', onLoad, true);
+})();

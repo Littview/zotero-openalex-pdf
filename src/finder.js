@@ -17,152 +17,382 @@ ZoteroOpenAlex.Finder = {
 	// and a Retry-After. How many times to wait that out for one item.
 	EUROPE_PMC_RETRIES: 2,
 
+	// Tags for items that still have no PDF, by outcome. Fixed English names rather
+	// than localized strings, so that everyone in a group library gets the same three
+	// tags whatever language their Zotero is in.
+	TAGS: {
+		'not-found': 'No PDF: no match on OpenAlex',
+		'no-open-copy': 'No PDF: no open-access copy',
+		'download-failed': 'No PDF: download failed'
+	},
+
+	// Failures that say nothing about the item: the same run tomorrow may well succeed
+	RETRY_CODES: ['auth', 'rate-limit', 'offline', 'europepmc-throttled'],
+
+	// How many items between writes of the log during a long run
+	FLUSH_EVERY: 25,
+
 	// Set once waiting has not been enough, so that the rest of the run stops waiting
 	_europePMCThrottled: false,
 
-	// A second invocation while a run is in flight would see items whose download has
-	// not landed yet and attach a duplicate, and would clear the first run's rows
-	_running: false,
+	// The run in flight, or null. Only one runs at a time: a second one would see items
+	// whose download has not landed yet and attach a duplicate. Items sent while it is
+	// busy are queued behind it instead, one batch per invocation.
+	_session: null,
+	_batches: [],
+	// IDs of the items waiting or being processed
+	_queued: new Set(),
 
 	/**
-	 * Entry point for the menu commands.
+	 * Entry point for the menu commands. Looks for a PDF for every eligible item, or
+	 * queues the items behind the run that is already in flight.
 	 *
 	 * @param {Zotero.Item[]} items
-	 * @param {Window} win
+	 * @param {Window} [win]
+	 * @param {Object} [options]
+	 * @param {Boolean} [options.dialog=true] - false to run without the progress window
+	 * @return {Promise<Object[]>} what happened to each item, as the records kept in the
+	 *     log (see log.js) plus an `itemID`
 	 */
-	async run(items, win) {
-		if (this._running) {
-			ZoteroOpenAlex.popup(
-				ZoteroOpenAlex.getString('openalex-pdf-progress-title'),
-				ZoteroOpenAlex.getString('openalex-pdf-already-running')
-			);
-			return;
+	async run(items, win, options = {}) {
+		// A cancelled run still finishes the item it is on before it lets go. Whatever
+		// is asked for in the meantime is a new run, not more of the cancelled one
+		while (this._session && this._session.progress.cancelled) {
+			await this._session.ended;
 		}
 
-		let candidates = this._collectItems(items);
-
-		if (!candidates.length) {
-			ZoteroOpenAlex.popup(
-				ZoteroOpenAlex.getString('openalex-pdf-progress-title'),
-				ZoteroOpenAlex.getString('openalex-pdf-no-eligible-items')
-			);
-			return;
+		let withPDF = [];
+		let candidates = this._collectItems(items, withPDF);
+		// Not awaited: these items are not part of the run
+		this._untag(withPDF);
+		let fresh = candidates.filter(item => !this._queued.has(item.id));
+		if (!fresh.length) {
+			if (options.dialog !== false) {
+				ZoteroOpenAlex.popup(
+					ZoteroOpenAlex.getString('openalex-pdf-progress-title'),
+					candidates.length
+						? ZoteroOpenAlex.getString('openalex-pdf-already-queued')
+						: ZoteroOpenAlex.getString('openalex-pdf-no-eligible-items')
+				);
+			}
+			return [];
 		}
 
-		// OpenAlex-hosted PDFs need a key. Without one they are simply skipped: the
-		// plugin is meant to work out of the box, so it never nags for a key
-		let hostedWanted = !!ZoteroOpenAlex.getPref('useHostedContent') && !!ZoteroOpenAlex.getAPIKey();
+		let batch = { items: fresh, records: [] };
+		let done = new Promise((resolve, reject) => {
+			batch.resolve = resolve;
+			batch.reject = reject;
+		});
+		for (let item of fresh) {
+			this._queued.add(item.id);
+		}
+		this._batches.push(batch);
 
-		this._running = true;
+		let session = this._session;
+		let starting = !session;
+		if (starting) {
+			session = this._session = this._newSession(options);
+		}
+		session.total += fresh.length;
+		for (let item of fresh) {
+			session.progress.add(item);
+		}
+		if (starting) {
+			this._drain(session);
+		}
+		else {
+			// A run is in flight: the new items are listed under its own, and it gets to
+			// them when it has finished what it is doing
+			session.progress.show();
+		}
+		return done;
+	},
+
+	_newSession(options) {
+		ZoteroOpenAlex.API.resetKeyState();
+		this._europePMCThrottled = false;
+		let end;
+		return {
+			// Resolves once the session has let go of the queue
+			ended: new Promise((resolve) => {
+				end = resolve;
+			}),
+			end,
+			progress: options.dialog === false
+				? ZoteroOpenAlex.silentProgress()
+				: ZoteroOpenAlex.createProgress(),
+			total: 0,
+			processed: 0,
+			counts: { attached: 0, notFound: 0, failed: 0 },
+			// OpenAlex-hosted PDFs need a key. Without one they are simply skipped: the
+			// plugin is meant to work out of the box, so it never nags for a key.
+			// Shared across items so one rejected key does not re-fail on every item
+			hosted: {
+				enabled: !!ZoteroOpenAlex.getPref('useHostedContent') && !!ZoteroOpenAlex.getAPIKey(),
+				disabledCode: null,
+				disabledReason: null
+			}
+		};
+	},
+
+	/** Work through the queued batches until none is left, then report. */
+	async _drain(session) {
+		let progress = session.progress;
+		// Answers the caller of the batch just finished. Held back for the last batch
+		// until the session is over, so that whoever awaited run() finds the plugin idle
+		let settle = () => {};
 		try {
-			await this._process(candidates, hostedWanted);
+			while (this._batches.length) {
+				settle();
+				let batch = this._batches[0];
+				let error = null;
+				try {
+					if (!progress.cancelled) {
+						await this._process(batch, session);
+					}
+				}
+				catch (e) {
+					error = e;
+				}
+				this._batches.shift();
+				for (let item of batch.items) {
+					this._queued.delete(item.id);
+				}
+				// Also after a cancelled or failed batch, so what it did find is kept
+				await ZoteroOpenAlex.Log.flush();
+				settle = () => (error ? batch.reject(error) : batch.resolve(batch.records));
+			}
+
+			let counts = session.counts;
+			let status = ZoteroOpenAlex.getString('openalex-pdf-status-done', {
+				attached: counts.attached,
+				missing: counts.notFound,
+				failed: counts.failed
+			});
+			if (session.hosted.disabledReason) {
+				status += ' — ' + session.hosted.disabledReason;
+			}
+			if (progress.cancelled) {
+				status = ZoteroOpenAlex.getString('openalex-pdf-status-cancelled') + ' — ' + status;
+			}
+			progress.setStatus(status);
+			ZoteroOpenAlex.log(`Finished: ${JSON.stringify(counts)}`);
 		}
 		finally {
-			this._running = false;
+			// Nothing above awaits after the last batch is gone, so a run that arrives
+			// now starts a session of its own rather than joining a finished one
+			this._session = null;
+			settle();
+			session.end();
 		}
 	},
 
-	async _process(candidates, hostedWanted) {
-		ZoteroOpenAlex.API.resetKeyState();
-		this._europePMCThrottled = false;
+	async _process(batch, session) {
+		let progress = session.progress;
+		let hosted = session.hosted;
+		let items = batch.items;
 
-		let progress = ZoteroOpenAlex.createProgress();
-		for (let item of candidates) {
-			progress.add(item);
-		}
 		progress.setStatus(ZoteroOpenAlex.getString('openalex-pdf-status-looking-up'));
 
 		let matches;
 		let rejected = new Set();
 		try {
-			matches = await this._matchWorks(candidates, progress, rejected);
+			matches = await this._matchWorks(items, progress, rejected);
 		}
 		catch (e) {
+			// The lookup itself failed, so nothing was learned about any of these items
 			Zotero.logError(e);
-			let message = this._describeError(e);
-			for (let item of candidates) {
-				progress.failed(item, message);
+			for (let item of items) {
+				await this._finish(batch, session, item, this._errorRecord(e));
 			}
-			progress.setStatus(message);
 			return;
 		}
 
-		let delay = parseInt(ZoteroOpenAlex.getPref('requestDelay'), 10) || 0;
-		let counts = { attached: 0, notFound: 0, failed: 0 };
-		let processed = 0;
-		// Shared across items so one rejected key does not re-fail on every item
-		let hosted = { enabled: hostedWanted, disabledReason: null };
-		if (ZoteroOpenAlex.API.keyRejected) {
+		if (ZoteroOpenAlex.API.keyRejected && !hosted.disabledCode) {
 			// Metadata fell back to anonymous access; hosted downloads cannot
 			hosted.enabled = false;
+			hosted.disabledCode = 'auth';
 			hosted.disabledReason = ZoteroOpenAlex.getString('openalex-pdf-error-auth');
 		}
 
-		for (let item of candidates) {
+		let delay = parseInt(ZoteroOpenAlex.getPref('requestDelay'), 10) || 0;
+		let skipWithPDF = ZoteroOpenAlex.getPref('skipItemsWithPDF');
+
+		for (let [index, item] of items.entries()) {
 			if (progress.cancelled) {
 				break;
 			}
-			processed++;
+			session.processed++;
 			progress.setStatus(ZoteroOpenAlex.getString('openalex-pdf-status-processing', {
-				current: processed,
-				total: candidates.length
+				current: session.processed,
+				total: session.total
 			}));
 
-			let work = matches.get(item.id) || this._arXivWork(item);
-			if (!work) {
-				counts.notFound++;
-				progress.failed(item, rejected.has(item.id)
-					? ZoteroOpenAlex.getString('openalex-pdf-result-year-mismatch')
-					: ZoteroOpenAlex.getString('openalex-pdf-result-no-work'));
+			// A queued item may have waited a while. Look at it again before touching it
+			if (!Zotero.Items.get(item.id) || item.deleted) {
+				progress.failed(item, ZoteroOpenAlex.getString('openalex-pdf-result-deleted'));
+				continue;
+			}
+			if (skipWithPDF && this._hasPDF(item)) {
+				progress.succeeded(item, ZoteroOpenAlex.getString('openalex-pdf-result-has-pdf'));
 				continue;
 			}
 
-			progress.processing(item, ZoteroOpenAlex.getString('openalex-pdf-result-downloading'));
-
-			try {
-				let result = await this._attachPDF(item, work, hosted, progress);
-				if (result.attached) {
-					counts.attached++;
-					progress.succeeded(item, result.message);
-				}
-				else {
-					counts.notFound++;
-					progress.failed(item, result.message);
-				}
+			let match = matches.get(item.id);
+			let work = match ? match.work : this._arXivWork(item);
+			let record;
+			if (!work) {
+				record = this._record('not-found', rejected.has(item.id) ? 'year-mismatch' : 'no-work');
 			}
-			catch (e) {
-				Zotero.logError(e);
-				counts.failed++;
-				progress.failed(item, this._describeError(e));
-			}
-
-			if (ZoteroOpenAlex.getPref('saveWorkIDToExtra')) {
+			else {
+				progress.processing(item, ZoteroOpenAlex.getString('openalex-pdf-result-downloading'));
 				try {
-					await this._saveWorkID(item, work);
+					record = await this._attachPDF(item, work, hosted, progress);
 				}
 				catch (e) {
 					Zotero.logError(e);
+					record = this._errorRecord(e);
+				}
+				record.matchedBy = match ? match.by : 'arxiv';
+				record.openalex = ZoteroOpenAlex.API.shortWorkID(work);
+				record.retracted = typeof work.is_retracted === 'boolean' ? work.is_retracted : null;
+
+				if (ZoteroOpenAlex.getPref('saveWorkIDToExtra')) {
+					try {
+						await this._saveWorkID(item, work);
+					}
+					catch (e) {
+						Zotero.logError(e);
+					}
 				}
 			}
+			await this._finish(batch, session, item, record);
 
-			if (delay > 0 && processed < candidates.length) {
+			if (delay > 0 && index < items.length - 1) {
 				await ZoteroOpenAlex.API.delay(delay);
 			}
 		}
+	},
 
-		let status = ZoteroOpenAlex.getString('openalex-pdf-status-done', {
-			attached: counts.attached,
-			missing: counts.notFound,
-			failed: counts.failed
-		});
-		if (hosted.disabledReason) {
-			status += ' — ' + hosted.disabledReason;
+	//
+	// Results
+	//
+
+	/**
+	 * A result record: what happened to one item, in a form that can be counted,
+	 * stored and exported. `reason` is a stable code; describe() turns it into words.
+	 */
+	_record(outcome, reason, details = {}) {
+		return Object.assign({
+			outcome,
+			reason,
+			date: new Date().toISOString(),
+			plugin: ZoteroOpenAlex.version
+		}, details);
+	},
+
+	/** The record for a failure that says nothing about the item itself. */
+	_errorRecord(e) {
+		let code = e && e.openAlexCode;
+		return this.RETRY_CODES.includes(code)
+			? this._record('error', code)
+			: this._record('error', 'unexpected', { detail: (e && e.message) || String(e) });
+	},
+
+	/** A record's reason in words, as shown in the progress window and the export. */
+	describe(record) {
+		switch (record.reason) {
+			case 'hosted':
+				return ZoteroOpenAlex.getString('openalex-pdf-result-attached-hosted');
+			case 'link':
+			case 'europepmc':
+				return ZoteroOpenAlex.getString('openalex-pdf-result-attached-link');
+			case 'no-work':
+				return ZoteroOpenAlex.getString('openalex-pdf-result-no-work');
+			case 'year-mismatch':
+				return ZoteroOpenAlex.getString('openalex-pdf-result-year-mismatch');
+			case 'no-fulltext':
+				return ZoteroOpenAlex.getString('openalex-pdf-result-no-fulltext');
+			case 'not-downloaded':
+				return ZoteroOpenAlex.getString('openalex-pdf-result-not-downloaded');
+			case 'auth':
+				return ZoteroOpenAlex.getString('openalex-pdf-error-auth');
+			case 'rate-limit':
+				return ZoteroOpenAlex.getString('openalex-pdf-error-rate-limit');
+			case 'offline':
+				return ZoteroOpenAlex.getString('openalex-pdf-error-offline');
+			case 'europepmc-throttled':
+				return ZoteroOpenAlex.getString('openalex-pdf-error-europepmc-throttled');
+			default:
+				return ZoteroOpenAlex.getString('openalex-pdf-error-unexpected');
 		}
-		if (progress.cancelled) {
-			status = ZoteroOpenAlex.getString('openalex-pdf-status-cancelled') + ' — ' + status;
+	},
+
+	/** Count one item's result, show it, keep it in the log and tag the item. */
+	async _finish(batch, session, item, record) {
+		// The technical message where there is one, as it says more than the stock line
+		let message = record.detail || this.describe(record);
+		if (record.outcome === 'attached') {
+			session.counts.attached++;
+			session.progress.succeeded(item, message);
 		}
-		progress.setStatus(status);
-		ZoteroOpenAlex.log(`Finished: ${JSON.stringify(counts)}`);
+		else {
+			session.counts[record.outcome === 'error' ? 'failed' : 'notFound']++;
+			session.progress.failed(item, message);
+		}
+		batch.records.push(Object.assign({ itemID: item.id }, record));
+
+		try {
+			await ZoteroOpenAlex.Log.record(item, record);
+			await this._tag(item, record);
+		}
+		catch (e) {
+			Zotero.logError(e);
+		}
+		if (batch.records.length % this.FLUSH_EVERY === 0) {
+			await ZoteroOpenAlex.Log.flush();
+		}
+	},
+
+	/**
+	 * Tag an item that still has no PDF with the reason, and clear that tag once it has
+	 * one. An 'error' leaves the tags alone: it is not a finding about the item.
+	 */
+	async _tag(item, record) {
+		if (!ZoteroOpenAlex.getPref('tagOutcomes') || record.outcome === 'error') {
+			return;
+		}
+		let wanted = this.TAGS[record.outcome];
+		let changed = false;
+		for (let tag of Object.values(this.TAGS)) {
+			if (tag !== wanted && item.hasTag(tag)) {
+				item.removeTag(tag);
+				changed = true;
+			}
+		}
+		if (wanted && !item.hasTag(wanted)) {
+			item.addTag(wanted);
+			changed = true;
+		}
+		if (changed) {
+			// Housekeeping, not an edit: keep the item where it is when sorted by date
+			await item.saveTx({ skipDateModifiedUpdate: true });
+		}
+	},
+
+	/**
+	 * Clear the tags from items that have a PDF after all: one the user added, or one
+	 * Zotero found. Running the plugin on a collection again is what tidies them up.
+	 */
+	async _untag(items) {
+		for (let item of items) {
+			try {
+				await this._tag(item, { outcome: 'attached' });
+			}
+			catch (e) {
+				Zotero.logError(e);
+			}
+		}
 	},
 
 	//
@@ -173,8 +403,11 @@ ZoteroOpenAlex.Finder = {
 	 * Regular, editable items with no PDF yet. Selecting an attachment counts as
 	 * selecting its parent, which is what happens when people click around in the
 	 * middle pane.
+	 *
+	 * @param {Zotero.Item[]} items
+	 * @param {Zotero.Item[]} [withPDF] - filled with the items left out for having a PDF
 	 */
-	_collectItems(items) {
+	_collectItems(items, withPDF = []) {
 		let seen = new Set();
 		let result = [];
 		let skipWithPDF = ZoteroOpenAlex.getPref('skipItemsWithPDF');
@@ -197,6 +430,7 @@ ZoteroOpenAlex.Finder = {
 				continue;
 			}
 			if (skipWithPDF && this._hasPDF(item)) {
+				withPDF.push(item);
 				continue;
 			}
 			result.push(item);
@@ -218,7 +452,9 @@ ZoteroOpenAlex.Finder = {
 	//
 
 	/**
-	 * @return {Promise<Map<Number, Object>>} item ID -> OpenAlex work
+	 * @return {Promise<Map<Number, Object>>} item ID -> { work, by }, where `work` is
+	 *     the OpenAlex work and `by` says what matched: 'doi', 'arxiv', 'pmid', 'pmcid'
+	 *     or 'title'
 	 */
 	async _matchWorks(items, progress, rejected = new Set()) {
 		let api = ZoteroOpenAlex.API;
@@ -229,37 +465,20 @@ ZoteroOpenAlex.Finder = {
 			identifiers.set(item.id, this._identifiers(item));
 		}
 
-		// DOI first — it is exact, free as a batch, and by far the most common
-		let dois = [];
-		for (let ids of identifiers.values()) {
-			if (ids.doi) {
-				dois.push(ids.doi);
+		// DOI first: it is exact, a hundred cost the same as one, and it is by far the
+		// most common. Then PMID and PMCID, each for whatever the pass before it missed
+		for (let field of ['doi', 'pmid', 'pmcid']) {
+			let wanted = items.filter(item => !matches.has(item.id) && identifiers.get(item.id)[field]);
+			if (!wanted.length) {
+				continue;
 			}
-		}
-		if (dois.length) {
-			let byDOI = await api.getWorksByIdentifiers('doi', dois);
-			for (let item of items) {
-				let doi = identifiers.get(item.id).doi;
-				if (doi && byDOI.has(doi)) {
-					matches.set(item.id, byDOI.get(doi));
-				}
-			}
-		}
-
-		// PMID for whatever the DOI pass missed
-		let pmids = [];
-		for (let item of items) {
-			let ids = identifiers.get(item.id);
-			if (!matches.has(item.id) && ids.pmid) {
-				pmids.push(ids.pmid);
-			}
-		}
-		if (pmids.length) {
-			let byPMID = await api.getWorksByIdentifiers('pmid', pmids);
-			for (let item of items) {
+			let found = await api.getWorksByIdentifiers(field,
+				wanted.map(item => identifiers.get(item.id)[field]));
+			for (let item of wanted) {
 				let ids = identifiers.get(item.id);
-				if (!matches.has(item.id) && ids.pmid && byPMID.has(ids.pmid)) {
-					matches.set(item.id, byPMID.get(ids.pmid));
+				let work = found.get(ids[field]);
+				if (work) {
+					matches.set(item.id, { work, by: field === 'doi' && ids.doiFromArXiv ? 'arxiv' : field });
 				}
 			}
 		}
@@ -288,7 +507,7 @@ ZoteroOpenAlex.Finder = {
 				}
 				let work = results.find(candidate => this._titleMatches(ids, candidate));
 				if (work) {
-					matches.set(item.id, work);
+					matches.set(item.id, { work, by: 'title' });
 				}
 				else if (results.some(candidate => this._titleOnlyMatches(ids, candidate))) {
 					// Same title, incompatible year: worth telling the user about rather
@@ -303,25 +522,45 @@ ZoteroOpenAlex.Finder = {
 
 	_identifiers(item) {
 		let api = ZoteroOpenAlex.API;
-		let extra = item.getField('extra') || '';
 
 		let doi = api.normalizeDOI(item.getField('DOI') || item.getExtraField('DOI'));
 
 		// arXiv preprints have a predictable DataCite DOI
 		let arxiv = this._arXivID(item);
-		if (!doi && arxiv) {
+		let doiFromArXiv = !doi && !!arxiv;
+		if (doiFromArXiv) {
 			doi = api.normalizeDOI('10.48550/arxiv.' + arxiv);
 		}
 
-		let pmidMatch = extra.match(/^\s*PMID\s*:\s*(\d+)/im);
-
 		return {
 			doi,
-			pmid: pmidMatch ? pmidMatch[1] : null,
+			doiFromArXiv,
+			pmid: api.normalizePMID(this._fieldOrExtra(item, 'PMID')),
+			pmcid: api.normalizePMCID(this._fieldOrExtra(item, 'PMCID')),
 			title: item.getField('title') || '',
 			normalizedTitle: this._normalizeTitle(item.getField('title') || ''),
 			year: this._year(item)
 		};
+	},
+
+	/**
+	 * PMID and PMCID are fields of their own for journal articles in current Zotero,
+	 * and a "PMID: 12345" line in Extra for other item types and in older libraries.
+	 */
+	_fieldOrExtra(item, name) {
+		let value = '';
+		try {
+			value = item.getField(name);
+		}
+		catch (e) {
+			// Not a field this Zotero knows
+		}
+		if (!value) {
+			let match = (item.getField('extra') || '')
+				.match(new RegExp('^\\s*' + name + '\\s*:\\s*(\\w+)', 'im'));
+			value = match ? match[1] : '';
+		}
+		return value;
 	},
 
 	/** "arXiv: 1706.03762v5" in Extra, or an arxiv.org URL -> "1706.03762" */
@@ -403,12 +642,18 @@ ZoteroOpenAlex.Finder = {
 	// Attaching
 	//
 
+	/**
+	 * Try each place a PDF could come from, best first.
+	 *
+	 * @return {Promise<Object>} a result record (see _record)
+	 */
 	async _attachPDF(item, work, hostedState, progress) {
 		let api = ZoteroOpenAlex.API;
-		let useHosted = hostedState.enabled && api.hasHostedPDF(work) && !!api.hostedPDFURL(work);
+		let hostedExists = api.hasHostedPDF(work) && !!api.hostedPDFURL(work);
+		let useHosted = hostedState.enabled && hostedExists;
 		let preferHosted = !!ZoteroOpenAlex.getPref('preferHostedContent');
 		let resolvers = this._buildURLResolvers(work, this._arXivWork(item));
-		let pmc = this._pmcCopy(work);
+		let pmc = this._pmcCopy(work, this._identifiers(item).pmcid);
 
 		let attempts = [];
 		if (useHosted && preferHosted) {
@@ -424,13 +669,9 @@ ZoteroOpenAlex.Finder = {
 			attempts.push('hosted');
 		}
 
-		if (!attempts.length) {
-			return {
-				attached: false,
-				message: ZoteroOpenAlex.getString('openalex-pdf-result-no-fulltext')
-			};
-		}
-
+		// Why a copy that exists could not be had this time, if that is the case. It
+		// starts out set when an earlier item got OpenAlex-hosted downloads switched off
+		let retry = !hostedState.enabled && hostedExists ? hostedState.disabledCode : null;
 		let lastError = null;
 		for (let attempt of attempts) {
 			try {
@@ -439,33 +680,41 @@ ZoteroOpenAlex.Finder = {
 						ZoteroOpenAlex.getString('openalex-pdf-result-downloading-hosted'));
 					let attachment = await this._attachHostedPDF(item, work);
 					if (attachment) {
-						return {
-							attached: true,
-							message: ZoteroOpenAlex.getString('openalex-pdf-result-attached-hosted')
-						};
+						return this._attached('hosted', attachment, { source: 'OpenAlex' });
 					}
 				}
 				else if (attempt === 'europepmc') {
 					progress.processing(item, 'Europe PMC');
 					let attachment = await this._attachEuropePMCPDF(item, pmc);
 					if (attachment) {
-						return {
-							attached: true,
-							message: ZoteroOpenAlex.getString('openalex-pdf-result-attached-link')
-						};
+						return this._attached('europepmc', attachment, {
+							source: 'Europe PMC',
+							version: pmc.version,
+							licence: pmc.license
+						});
 					}
 				}
 				else {
-					let attachment = await Zotero.Attachments.addFileFromURLs(item, resolvers, {
-						onAccessMethodStart: (accessMethod) => {
-							progress.processing(item, accessMethod || '');
-						}
-					});
+					// Zotero does not say which link gave the PDF. So each link is handed
+					// over as a function, which Zotero calls only when it gets to that
+					// link: the last one called is the one that worked
+					let tried = {};
+					let attachment = await Zotero.Attachments.addFileFromURLs(item,
+						resolvers.map(resolver => async () => {
+							tried = resolver;
+							return [resolver];
+						}),
+						{
+							onAccessMethodStart: (accessMethod) => {
+								progress.processing(item, accessMethod || '');
+							}
+						});
 					if (attachment) {
-						return {
-							attached: true,
-							message: ZoteroOpenAlex.getString('openalex-pdf-result-attached-link')
-						};
+						return this._attached('link', attachment, {
+							source: tried.accessMethod,
+							version: tried.articleVersion,
+							licence: tried.license
+						});
 					}
 				}
 			}
@@ -475,20 +724,43 @@ ZoteroOpenAlex.Finder = {
 				if (attempt === 'hosted'
 						&& (e.openAlexCode === 'auth' || e.openAlexCode === 'rate-limit')) {
 					hostedState.enabled = false;
+					hostedState.disabledCode = e.openAlexCode;
 					hostedState.disabledReason = this._describeError(e);
 					ZoteroOpenAlex.log('Disabling OpenAlex-hosted downloads: ' + e.message);
+				}
+				if (this.RETRY_CODES.includes(e.openAlexCode)) {
+					retry = e.openAlexCode;
 				}
 				Zotero.logError(e);
 				lastError = e;
 			}
 		}
 
-		return {
-			attached: false,
-			message: lastError
-				? this._describeError(lastError)
-				: ZoteroOpenAlex.getString('openalex-pdf-result-not-downloaded')
-		};
+		if (!retry && Zotero.HTTP.browserIsOffline()) {
+			retry = 'offline';
+		}
+		if (retry) {
+			return this._record('error', retry);
+		}
+		// Nothing free to read was on offer. A paywalled publisher page may have been
+		// tried all the same, on the chance that the user's network has access
+		if (!pmc && !this._hasOpenCopy(work)) {
+			return this._record('no-open-copy', 'no-fulltext');
+		}
+		return this._record('download-failed', 'not-downloaded',
+			lastError ? { detail: this._describeError(lastError) } : {});
+	},
+
+	/** Whether OpenAlex lists a copy that is free to read (the arXiv stand-in counts). */
+	_hasOpenCopy(work) {
+		return !!(work.open_access && work.open_access.is_oa)
+			|| [work.best_oa_location, ...(work.locations || [])]
+				.some(location => !!location && !!location.is_oa);
+	},
+
+	_attached(how, attachment, details) {
+		return this._record('attached', how,
+			Object.assign(details, { url: attachment.getField('url') }));
 	},
 
 	/**
@@ -639,7 +911,8 @@ ZoteroOpenAlex.Finder = {
 			locations.push({
 				pdf_url: work.open_access.oa_url,
 				is_oa: true,
-				version: work.best_oa_location && work.best_oa_location.version
+				version: work.best_oa_location && work.best_oa_location.version,
+				license: work.best_oa_location && work.best_oa_location.license
 			});
 		}
 
@@ -657,7 +930,8 @@ ZoteroOpenAlex.Finder = {
 					url: location.pdf_url,
 					pageURL: location.landing_page_url || undefined,
 					accessMethod: sourceName,
-					articleVersion: location.version
+					articleVersion: location.version,
+					license: location.license
 				});
 			}
 			else if (location.landing_page_url && !seen.has(location.landing_page_url)) {
@@ -667,17 +941,20 @@ ZoteroOpenAlex.Finder = {
 					rank: rank + 5,
 					pageURL: location.landing_page_url,
 					accessMethod: sourceName,
-					articleVersion: location.version
+					articleVersion: location.version,
+					license: location.license
 				});
 			}
 		}
 
 		entries.sort((a, b) => a.rank - b.rank);
+		// `license` is ours, for the log; Zotero's downloader ignores it
 		return entries.slice(0, this.MAX_RESOLVERS).map(entry => ({
 			url: entry.url,
 			pageURL: entry.pageURL,
 			accessMethod: entry.accessMethod,
-			articleVersion: entry.articleVersion
+			articleVersion: entry.articleVersion,
+			license: entry.license
 		}));
 	},
 
@@ -690,13 +967,13 @@ ZoteroOpenAlex.Finder = {
 	},
 
 	/**
-	 * The work's PubMed Central copy as `{ id: 'PMC7315193', is_oa, version }`, or null.
-	 * With several PMC locations, the best-ranked one.
+	 * The work's PubMed Central copy as `{ id: 'PMC7315193', is_oa, version, license }`,
+	 * or null. With several PMC locations, the best-ranked one.
 	 *
 	 * OpenAlex writes the ID with its prefix in location URLs and without it in
 	 * `ids.pmcid` ("https://www.ncbi.nlm.nih.gov/pmc/articles/7315193").
 	 */
-	_pmcCopy(work) {
+	_pmcCopy(work, itemPMCID = null) {
 		const PMC_URL = /\b(?:ncbi\.nlm\.nih\.gov|europepmc\.org)\/(?:pmc\/)?articles\/(?:pmc)?(\d+)/i;
 		let best = null;
 		for (let location of work.locations || []) {
@@ -708,7 +985,12 @@ ZoteroOpenAlex.Finder = {
 			if (!match) {
 				continue;
 			}
-			let copy = { id: 'PMC' + match[1], is_oa: !!location.is_oa, version: location.version };
+			let copy = {
+				id: 'PMC' + match[1],
+				is_oa: !!location.is_oa,
+				version: location.version,
+				license: location.license
+			};
 			if (!best || this._locationRank(copy) < this._locationRank(best)) {
 				best = copy;
 			}
@@ -716,9 +998,10 @@ ZoteroOpenAlex.Finder = {
 		if (best) {
 			return best;
 		}
-		// Known by ID only, so nothing says which version PMC holds
-		let match = /(?:^|\/)(?:pmc)?(\d+)\/?\s*$/i.exec((work.ids && work.ids.pmcid) || '');
-		return match ? { id: 'PMC' + match[1], is_oa: true, version: undefined } : null;
+		// Known by ID only, OpenAlex's or else the Zotero item's own, so nothing says
+		// which version PMC holds
+		let id = ZoteroOpenAlex.API.normalizePMCID(work.ids && work.ids.pmcid) || itemPMCID;
+		return id ? { id, is_oa: true, version: undefined } : null;
 	},
 
 	async _saveWorkID(item, work) {

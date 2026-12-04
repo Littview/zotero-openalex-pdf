@@ -3,8 +3,8 @@
  * Copyright (c) 2026 Littview Inc. — MIT licensed. See LICENSE.
  *
  * Two hosts are involved:
- *   api.openalex.org      metadata; works without a key (small daily credit
- *                         allowance), better with one
+ *   api.openalex.org      metadata; works without a key, on a small daily allowance
+ *                         shared by everyone on the same network, better with one
  *   content.openalex.org  OpenAlex-hosted full text; always requires a key
  *
  * The key is sent as an Authorization header rather than an `api_key` query
@@ -19,11 +19,12 @@ ZoteroOpenAlex.API = {
 	SELECT: [
 		'id', 'doi', 'ids', 'title', 'display_name', 'publication_year', 'type',
 		'open_access', 'best_oa_location', 'primary_location', 'locations',
-		'has_content', 'content_urls'
+		'has_content', 'content_urls', 'is_retracted'
 	].join(','),
 
-	// OpenAlex allows up to 50 values in an OR filter
-	MAX_BATCH: 50,
+	// OpenAlex allows up to 100 values in an OR filter, and a request costs the same
+	// however many it carries
+	MAX_BATCH: 100,
 	MAX_RETRIES: 2,
 
 	// Set when OpenAlex rejects the configured key, so we stop sending it and fall
@@ -58,18 +59,6 @@ ZoteroOpenAlex.API = {
 	},
 
 	/**
-	 * Append the polite-pool contact address. OpenAlex asks for this instead of a
-	 * custom User-Agent, which XHR will not let us set anyway.
-	 */
-	_withMailto(url) {
-		let email = (ZoteroOpenAlex.getPref('email') || '').trim();
-		if (!email) {
-			return url;
-		}
-		return url + (url.includes('?') ? '&' : '?') + 'mailto=' + encodeURIComponent(email);
-	},
-
-	/**
 	 * GET with 429 handling. Never throws on a non-2xx status except for the cases
 	 * the caller cannot recover from; returns the XHR so callers can inspect status.
 	 */
@@ -79,7 +68,7 @@ ZoteroOpenAlex.API = {
 			let sentKey = !!this._authHeaders().Authorization;
 			let xhr;
 			try {
-				xhr = await Zotero.HTTP.request('GET', this._withMailto(url), {
+				xhr = await Zotero.HTTP.request('GET', url, {
 					headers: Object.assign({}, this._authHeaders(), options.headers),
 					responseType: options.responseType || 'json',
 					timeout: options.timeout || 30000,
@@ -160,6 +149,15 @@ ZoteroOpenAlex.API = {
 		return match ? match[1] : null;
 	},
 
+	/** "https://www.ncbi.nlm.nih.gov/pmc/articles/7315193", "pmc7315193" -> "PMC7315193" */
+	normalizePMCID(pmcid) {
+		if (!pmcid) {
+			return null;
+		}
+		let match = String(pmcid).match(/(?:^|\/|\b)(?:pmc)?(\d{1,9})\/?\s*$/i);
+		return match ? 'PMC' + match[1] : null;
+	},
+
 	/** "https://openalex.org/W123" -> "W123" */
 	shortWorkID(work) {
 		let id = typeof work === 'string' ? work : (work && work.id);
@@ -171,9 +169,9 @@ ZoteroOpenAlex.API = {
 	},
 
 	/**
-	 * Look works up in batches of 50.
+	 * Look works up in batches of 100.
 	 *
-	 * @param {String} field - 'doi' or 'pmid'
+	 * @param {String} field - 'doi', 'pmid' or 'pmcid'
 	 * @param {String[]} values - already normalized
 	 * @return {Promise<Map<String, Object>>} normalized identifier -> work
 	 */
@@ -189,9 +187,12 @@ ZoteroOpenAlex.API = {
 			let json = await this._getJSON(url);
 
 			for (let work of json.results || []) {
-				let key = field === 'doi'
-					? this.normalizeDOI(work.doi)
-					: this.normalizePMID(work.ids && work.ids.pmid);
+				let ids = work.ids || {};
+				let key = {
+					doi: () => this.normalizeDOI(work.doi),
+					pmid: () => this.normalizePMID(ids.pmid),
+					pmcid: () => this.normalizePMCID(ids.pmcid)
+				}[field]();
 				if (key && !found.has(key)) {
 					found.set(key, work);
 				}

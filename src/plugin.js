@@ -42,6 +42,28 @@ var ZoteroOpenAlex = {
 			this.log('Falling back to built-in strings for the progress dialog: ' + e);
 		}
 
+		// When the plugin is updated while Zotero is running, Zotero 7 does not read the
+		// defaults of newly added settings from prefs.js until it is restarted. Supply
+		// them here, so that a new setting is never undefined in the meantime
+		try {
+			let defaults = Services.prefs.getDefaultBranch('extensions.zotero.' + this.PREF_BRANCH);
+			if (defaults.getPrefType('tagOutcomes') === defaults.PREF_INVALID) {
+				defaults.setBoolPref('tagOutcomes', true);
+			}
+		}
+		catch (e) {
+			this.log(e);
+		}
+
+		// OpenAlex stopped using the contact address this plugin once sent with its
+		// requests, so the setting is gone. Forget the address rather than keep it
+		try {
+			Zotero.Prefs.clear(this.PREF_BRANCH + 'email');
+		}
+		catch (e) {
+			this.log(e);
+		}
+
 		await this.registerPreferencePane();
 		this.registerMenus();
 
@@ -61,6 +83,12 @@ var ZoteroOpenAlex = {
 	shutdown() {
 		for (let win of Zotero.getMainWindows()) {
 			this._removeLegacyMenus(win);
+			try {
+				this._removeFTL(win);
+			}
+			catch (e) {
+				this.log(e);
+			}
 		}
 		this._legacyMenus = null;
 
@@ -95,6 +123,9 @@ var ZoteroOpenAlex = {
 			delete Zotero.OpenAlexPDF;
 		}
 
+		// Normally written at the end of each run; this covers a run cut short
+		this.Log.flush();
+
 		if (this._progressQueue && this._onCancel) {
 			this._progressQueue.removeListener('cancel', this._onCancel);
 			delete this._progressQueue._openAlexCancelListener;
@@ -105,8 +136,11 @@ var ZoteroOpenAlex = {
 	},
 
 	onMainWindowLoad(window) {
-		// Menu labels are Fluent IDs, so the window needs our .ftl loaded
+		// Menu labels are Fluent IDs, so the window needs our .ftl loaded. After an
+		// update in a running Zotero the window may still hold the previous version's
+		// copy, without the strings added since, so drop that one first
 		try {
+			this._removeFTL(window);
 			window.MozXULElement.insertFTLIfNeeded(this.FTL_FILE);
 		}
 		catch (e) {
@@ -119,6 +153,13 @@ var ZoteroOpenAlex = {
 
 	onMainWindowUnload(window) {
 		this._removeLegacyMenus(window);
+	},
+
+	_removeFTL(window) {
+		let link = window.document.querySelector(`link[rel="localization"][href="${this.FTL_FILE}"]`);
+		if (link) {
+			link.remove();
+		}
 	},
 
 	//
@@ -195,7 +236,7 @@ var ZoteroOpenAlex = {
 					ctx.setVisible(items.length > 0);
 				},
 				onCommand: (event, ctx) => {
-					this.run(ctx.items, event.target.ownerGlobal);
+					this.run(ctx.items, this._windowOf(event));
 				}
 			}]
 		});
@@ -217,7 +258,15 @@ var ZoteroOpenAlex = {
 					ctx.setEnabled(items.length > 0);
 				},
 				onCommand: (event, ctx) => {
-					this.run(ctx.items, event.target.ownerGlobal);
+					this.run(ctx.items, this._windowOf(event));
+				}
+			}, {
+				menuType: 'menuitem',
+				l10nID: 'openalex-pdf-menuitem-export',
+				icon,
+				enableForTabTypes: ['library'],
+				onCommand: (event) => {
+					this.exportLog(this._windowOf(event));
 				}
 			}]
 		});
@@ -227,7 +276,16 @@ var ZoteroOpenAlex = {
 	},
 
 	/**
-	 * Zotero 7: the same two menu items as registerMenus(), added straight to the
+	 * The window a menu command came from. Zotero 11 renamed `ownerGlobal` to
+	 * `documentGlobal`, and there the old name is undefined rather than an error.
+	 */
+	_windowOf(event) {
+		let target = event && event.target;
+		return (target && (target.documentGlobal || target.ownerGlobal)) || Zotero.getMainWindow();
+	},
+
+	/**
+	 * Zotero 7: the same menu items as registerMenus(), added straight to the
 	 * window's item context menu and Tools menu.
 	 */
 	_addLegacyMenus(win) {
@@ -239,7 +297,7 @@ var ZoteroOpenAlex = {
 		this._legacyMenus.set(win, entry);
 
 		let selectedItems = () => (win.ZoteroPane ? win.ZoteroPane.getSelectedItems() : []);
-		let add = (popupID, itemID, l10nID, onShowing) => {
+		let add = (popupID, itemID, l10nID, onCommand, onShowing) => {
 			let popup = doc.getElementById(popupID);
 			if (!popup) {
 				this.log('Menu not found: ' + popupID);
@@ -250,7 +308,7 @@ var ZoteroOpenAlex = {
 			menuitem.classList.add('menuitem-iconic');
 			menuitem.setAttribute('data-l10n-id', l10nID);
 			menuitem.style.listStyleImage = `url("${this.rootURI}icons/openalex-16.svg")`;
-			menuitem.addEventListener('command', () => this.run(selectedItems(), win));
+			menuitem.addEventListener('command', onCommand);
 			popup.appendChild(menuitem);
 			entry.elements.push(menuitem);
 
@@ -263,15 +321,22 @@ var ZoteroOpenAlex = {
 			entry.listeners.push([popup, listener]);
 		};
 
-		add('zotero-itemmenu', 'openalex-pdf-itemmenu', 'openalex-pdf-menuitem', (menuitem) => {
+		let find = () => this.run(selectedItems(), win);
+		let inLibrary = () => !win.Zotero_Tabs || win.Zotero_Tabs.selectedType === 'library';
+
+		add('zotero-itemmenu', 'openalex-pdf-itemmenu', 'openalex-pdf-menuitem', find, (menuitem) => {
 			let items = selectedItems().filter(item => item.isRegularItem() || item.parentItem);
 			menuitem.hidden = !items.length;
 		});
-		add('menu_ToolsPopup', 'openalex-pdf-toolsmenu', 'openalex-pdf-menuitem-tools', (menuitem) => {
-			let inLibrary = !win.Zotero_Tabs || win.Zotero_Tabs.selectedType === 'library';
+		add('menu_ToolsPopup', 'openalex-pdf-toolsmenu', 'openalex-pdf-menuitem-tools', find, (menuitem) => {
 			let items = selectedItems().filter(item => item && item.isRegularItem());
-			menuitem.disabled = !inLibrary || !items.length;
+			menuitem.disabled = !inLibrary() || !items.length;
 		});
+		add('menu_ToolsPopup', 'openalex-pdf-toolsmenu-export', 'openalex-pdf-menuitem-export',
+			() => this.exportLog(win),
+			(menuitem) => {
+				menuitem.disabled = !inLibrary();
+			});
 	},
 
 	_removeLegacyMenus(win) {
@@ -291,6 +356,14 @@ var ZoteroOpenAlex = {
 	run(items, win) {
 		// Errors here would otherwise be swallowed by the menu command handler
 		this.Finder.run(items || [], win || Zotero.getMainWindow())
+			.catch(e => {
+				Zotero.logError(e);
+				this.alert(win, this.getString('openalex-pdf-error-unexpected'), String(e));
+			});
+	},
+
+	exportLog(win) {
+		this.Log.exportForView(win || Zotero.getMainWindow())
 			.catch(e => {
 				Zotero.logError(e);
 				this.alert(win, this.getString('openalex-pdf-error-unexpected'), String(e));
@@ -374,7 +447,28 @@ var ZoteroOpenAlex = {
 			},
 			setStatus(message) {
 				dialog.setStatus(message);
+			},
+			/** Bring the window back, for items added to a run that is under way */
+			show() {
+				dialog.open();
 			}
+		};
+	},
+
+	/**
+	 * The same interface with nothing behind it, for a run without the progress
+	 * window. What happened to each item is in the records the run returns.
+	 */
+	silentProgress() {
+		let nothing = () => {};
+		return {
+			cancelled: false,
+			add: nothing,
+			processing: nothing,
+			succeeded: nothing,
+			failed: nothing,
+			setStatus: nothing,
+			show: nothing
 		};
 	},
 

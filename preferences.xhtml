@@ -3,6 +3,8 @@
 	Copyright (c) 2026 Littview Inc. — MIT licensed. See LICENSE.
 
 	Loaded as a XUL fragment: XUL is the default namespace, HTML lives under html:.
+	No inline event handlers: Zotero 11's platform blocks them. preferences.js attaches
+	them by element ID.
 -->
 <vbox id="openalex-pdf-prefpane">
 	<linkset>
@@ -16,20 +18,13 @@
 			</label>
 
 			<hbox align="center">
-				<label data-l10n-id="openalex-pdf-prefs-email-label" control="openalex-pdf-email"/>
-				<html:input type="text" id="openalex-pdf-email" class="flex-1"
-						preference="extensions.zotero.openalexpdf.email"/>
-			</hbox>
-			<description class="description" data-l10n-id="openalex-pdf-prefs-email-description"/>
-
-			<hbox align="center">
 				<label data-l10n-id="openalex-pdf-prefs-apikey-label" control="openalex-pdf-apikey"/>
 				<html:input type="password" id="openalex-pdf-apikey" class="flex-1"
 						preference="extensions.zotero.openalexpdf.apiKey"/>
-				<button data-l10n-id="openalex-pdf-prefs-apikey-test" native="true"
-						oncommand="ZoteroOpenAlexPrefs.testKey()"/>
-				<button data-l10n-id="openalex-pdf-prefs-apikey-get" native="true"
-						oncommand="ZoteroOpenAlexPrefs.openKeyPage()"/>
+				<button id="openalex-pdf-apikey-test" data-l10n-id="openalex-pdf-prefs-apikey-test"
+						native="true"/>
+				<button id="openalex-pdf-apikey-get" data-l10n-id="openalex-pdf-prefs-apikey-get"
+						native="true"/>
 			</hbox>
 			<description class="description" id="openalex-pdf-apikey-status"/>
 			<description class="description" data-l10n-id="openalex-pdf-prefs-apikey-description"/>
@@ -65,10 +60,21 @@
 					preference="extensions.zotero.openalexpdf.saveWorkIDToExtra"/>
 		</groupbox>
 
+		<groupbox aria-labelledby="openalex-pdf-tracking-title">
+			<label>
+				<html:h2 id="openalex-pdf-tracking-title" data-l10n-id="openalex-pdf-prefs-tracking-header"/>
+			</label>
+
+			<checkbox data-l10n-id="openalex-pdf-prefs-tag" native="true"
+					preference="extensions.zotero.openalexpdf.tagOutcomes"/>
+			<description class="description" data-l10n-id="openalex-pdf-prefs-tag-description"/>
+			<description class="description" data-l10n-id="openalex-pdf-prefs-log-description"/>
+		</groupbox>
+
 		<description class="description" id="openalex-pdf-about" style="margin-top: 1.5em">
 			<html:span data-l10n-id="openalex-pdf-prefs-about"/>
-			<label is="text-link" data-l10n-id="openalex-pdf-prefs-about-link" style="margin-inline-start: 0.3em"
-					onclick="ZoteroOpenAlexPrefs.openLittview()"/>
+			<label is="text-link" id="openalex-pdf-about-link" data-l10n-id="openalex-pdf-prefs-about-link"
+					style="margin-inline-start: 0.3em"/>
 		</description>
 	</vbox>
 </vbox>

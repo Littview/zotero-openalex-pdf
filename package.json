@@ -1,6 +1,6 @@
 {
 	"name": "zotero-openalex-pdf",
-	"version": "0.4.1",
+	"version": "0.5.0",
 	"description": "Zotero plugin that finds and attaches open-access PDFs via OpenAlex",
 	"license": "MIT",
 	"private": true,

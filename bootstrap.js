@@ -14,9 +14,14 @@ function install() {}
 function uninstall() {}
 
 async function startup({ id, version, rootURI }) {
-	Services.scriptloader.loadSubScript(rootURI + 'src/plugin.js');
-	Services.scriptloader.loadSubScript(rootURI + 'src/openalex-client.js');
-	Services.scriptloader.loadSubScript(rootURI + 'src/finder.js');
+	// `allowUnsafeURL` is for Zotero 11, whose platform refuses to load a script from
+	// inside an .xpi without it. Earlier versions ignore the option.
+	for (let file of ['plugin.js', 'openalex-client.js', 'log.js', 'finder.js']) {
+		Services.scriptloader.loadSubScriptWithOptions(rootURI + 'src/' + file, {
+			target: globalThis,
+			allowUnsafeURL: true
+		});
+	}
 	await ZoteroOpenAlex.init({ id, version, rootURI });
 }
 

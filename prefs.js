@@ -1,9 +1,6 @@
 // Default preferences for Zotero OpenAlex PDF Finder.
 // Loaded by Zotero at plugin install; read via Zotero.Prefs.get('openalexpdf.<name>').
 
-// Contact email sent as OpenAlex's `mailto` parameter (the "polite pool").
-pref("extensions.zotero.openalexpdf.email", "");
-
 // OpenAlex API key. Free at https://openalex.org/settings/api
 // Required only for OpenAlex-hosted PDF downloads and for higher metadata limits.
 pref("extensions.zotero.openalexpdf.apiKey", "");
@@ -25,6 +22,10 @@ pref("extensions.zotero.openalexpdf.skipItemsWithPDF", true);
 
 // Record the matched OpenAlex work ID in the item's Extra field.
 pref("extensions.zotero.openalexpdf.saveWorkIDToExtra", false);
+
+// Tag items that still have no PDF after a run with the reason ("No PDF: …"),
+// and remove the tag once a PDF is attached.
+pref("extensions.zotero.openalexpdf.tagOutcomes", true);
 
 // Milliseconds to pause between items, to stay well under OpenAlex's rate limit.
 pref("extensions.zotero.openalexpdf.requestDelay", 250);
