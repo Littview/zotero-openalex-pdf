@@ -3,13 +3,13 @@
 		"openalex-pdf@littview.com": {
 			"updates": [
 				{
-					"version": "0.4.1",
-					"update_link": "https://github.com/Littview/zotero-openalex-pdf/releases/download/v0.4.1/zotero-openalex-pdf-0.4.1.xpi",
-					"update_hash": "sha256:a817767ef827e09f492053d191e1b2215b526856f755c3c5dc28a06aa66cd5d1",
+					"version": "0.5.0",
+					"update_link": "https://github.com/Littview/zotero-openalex-pdf/releases/download/v0.5.0/zotero-openalex-pdf-0.5.0.xpi",
+					"update_hash": "sha256:d1e99844a822ecca6e1a808a18a21fd6d11963edf54c7cda0733247da469b127",
 					"applications": {
 						"zotero": {
 							"strict_min_version": "7.0",
-							"strict_max_version": "*"
+							"strict_max_version": "11.*"
 						}
 					}
 				}
